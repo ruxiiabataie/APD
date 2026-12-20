@@ -1,0 +1,20 @@
+# Private course handouts and official assignment; never commit or push.
+/documentation/
+/docs/
+
+# Local build products.
+/build/
+/bin/
+*.o
+*.d
+*.exe
+/job_dispatcher
+/dispatcher
+
+# Generated run artifacts. Keep input files, test source, benchmark scripts,
+# and documentation examples version-controlled.
+/output/*
+!/output/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/benchmarks/results/
