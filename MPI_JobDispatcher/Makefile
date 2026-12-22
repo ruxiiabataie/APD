@@ -2,14 +2,29 @@ MPICC ?= mpicc
 CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 
 TARGET := dispatcher
-SOURCES := src/main.c
+SOURCES := src/main.c src/dispatcher.c src/worker.c src/job_executor.c \
+	src/algorithms.c src/job_input.c src/scheduler.c
+ALGORITHM_TEST := tests/test_algorithms
+SCHEDULER_TEST := tests/test_scheduler
 
-.PHONY: all clean
+.PHONY: all test clean
 
 all: $(TARGET)
 
-$(TARGET): $(SOURCES)
-	$(MPICC) $(CFLAGS) -o $@ $(SOURCES)
+$(TARGET): $(SOURCES) include/algorithms.h include/dispatcher.h include/job.h \
+	include/job_executor.h include/job_input.h include/mpi_protocol.h \
+	include/scheduler.h include/worker.h
+	$(MPICC) $(CFLAGS) -Iinclude -o $@ $(SOURCES)
+
+$(ALGORITHM_TEST): tests/test_algorithms.c src/algorithms.c include/algorithms.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_algorithms.c src/algorithms.c
+
+$(SCHEDULER_TEST): tests/test_scheduler.c src/scheduler.c include/scheduler.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_scheduler.c src/scheduler.c
+
+test: $(ALGORITHM_TEST) $(SCHEDULER_TEST)
+	./$(ALGORITHM_TEST)
+	./$(SCHEDULER_TEST)
 
 clean:
-	rm -f $(TARGET) src/*.o
+	rm -f $(TARGET) $(ALGORITHM_TEST) $(SCHEDULER_TEST) src/*.o

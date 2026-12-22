@@ -1,0 +1,148 @@
+#include "dispatcher.h"
+
+#include "job.h"
+#include "job_input.h"
+#include "mpi_protocol.h"
+#include "scheduler.h"
+
+#include <mpi.h>
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void stop_workers(int process_count)
+{
+    for (int rank = 1; rank < process_count; ++rank) {
+        MPI_Send(NULL, 0, MPI_UINT64_T, rank, TAG_WORKER_TERMINATE,
+                 MPI_COMM_WORLD);
+    }
+}
+
+static int dispatch_job(Scheduler *scheduler, int worker_rank,
+                        const Job *job)
+{
+    uint64_t header[4] = {
+        job->job_id,
+        (uint64_t)job->type,
+        job->number,
+        job->type == JOB_ANAGRAMS ? (uint64_t)strlen(job->text) + 1 : 0
+    };
+
+    if (scheduler_assign_job(scheduler, worker_rank, job->job_id) != 0) {
+        return -1;
+    }
+    MPI_Send(header, 4, MPI_UINT64_T, worker_rank, TAG_JOB_ASSIGNMENT,
+             MPI_COMM_WORLD);
+    if (header[3] > 0) {
+        MPI_Send(job->text, (int)header[3], MPI_CHAR, worker_rank,
+                 TAG_JOB_ASSIGNMENT, MPI_COMM_WORLD);
+    }
+    printf("Assigned job %" PRIu64 " to worker %d.\n",
+           job->job_id, worker_rank);
+    return 0;
+}
+
+static void abort_protocol(const char *message)
+{
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    fprintf(stderr, "MPI protocol error on rank %d: %s\n", rank, message);
+    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    exit(EXIT_FAILURE);
+}
+
+static int receive_result(Scheduler *scheduler)
+{
+    uint64_t header[2];
+    MPI_Status status;
+    MPI_Recv(header, 2, MPI_UINT64_T, MPI_ANY_SOURCE, TAG_RESULT_HEADER,
+             MPI_COMM_WORLD, &status);
+
+    int worker_rank = status.MPI_SOURCE;
+    uint64_t expected_job_id;
+    if (scheduler_get_active_job(scheduler, worker_rank, &expected_job_id) != 0 ||
+        header[1] == 0 || header[1] > MAX_ANAGRAM_RESULT_SIZE) {
+        abort_protocol("result came from an invalid worker or had an invalid size");
+    }
+
+    char *result_data = malloc((size_t)header[1]);
+    if (result_data == NULL) {
+        abort_protocol("could not allocate the result payload buffer");
+    }
+    MPI_Status payload_status;
+    MPI_Recv(result_data, (int)header[1], MPI_CHAR, worker_rank,
+             TAG_RESULT_PAYLOAD, MPI_COMM_WORLD, &payload_status);
+    int received_size;
+    MPI_Get_count(&payload_status, MPI_CHAR, &received_size);
+
+    if (header[0] != expected_job_id ||
+        received_size != (int)header[1] ||
+        result_data[header[1] - 1] != '\0') {
+        free(result_data);
+        abort_protocol("result job ID or null terminator did not match");
+    }
+    if (scheduler_complete_job(scheduler, worker_rank, header[0]) != 0) {
+        free(result_data);
+        abort_protocol("worker state could not be completed");
+    }
+
+    printf("Completed job %" PRIu64 " on worker %d:\n%s",
+           header[0], worker_rank, result_data);
+    if (header[1] == 1 || result_data[header[1] - 2] != '\n') {
+        putchar('\n');
+    }
+    free(result_data);
+    return 0;
+}
+
+int dispatcher_run(int process_count, int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "Usage: %s <input-file>\n", argv[0]);
+        stop_workers(process_count);
+        return EXIT_FAILURE;
+    }
+
+    Scheduler scheduler = {0};
+    JobInput input = {0};
+    int failed = 0;
+
+    if (scheduler_initialize(&scheduler, process_count) != 0) {
+        stop_workers(process_count);
+        return EXIT_FAILURE;
+    }
+    if (job_input_open(&input, argv[1]) != 0) {
+        fprintf(stderr, "Could not open input file: %s\n", argv[1]);
+        stop_workers(process_count);
+        scheduler_destroy(&scheduler);
+        return EXIT_FAILURE;
+    }
+
+    Job job;
+    int input_status;
+    while ((input_status = job_input_next(&input, &job)) == 1) {
+        int worker_rank = scheduler_find_free_worker(&scheduler);
+        while (worker_rank == -1) {
+            receive_result(&scheduler);
+            worker_rank = scheduler_find_free_worker(&scheduler);
+        }
+        if (dispatch_job(&scheduler, worker_rank, &job) != 0) {
+            failed = 1;
+            break;
+        }
+    }
+    if (input_status < 0) {
+        fprintf(stderr, "Invalid job input in file: %s\n", argv[1]);
+        failed = 1;
+    }
+
+    while (scheduler_busy_worker_count(&scheduler) > 0) {
+        receive_result(&scheduler);
+    }
+    stop_workers(process_count);
+    job_input_close(&input);
+    scheduler_destroy(&scheduler);
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
