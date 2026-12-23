@@ -11,6 +11,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    uint64_t job_id;
+    char client_id[32];
+    int active;
+} ActiveJob;
+
+static ActiveJob *active_jobs;
 
 static void stop_workers(int process_count)
 {
@@ -33,6 +43,9 @@ static int dispatch_job(Scheduler *scheduler, int worker_rank,
     if (scheduler_assign_job(scheduler, worker_rank, job->job_id) != 0) {
         return -1;
     }
+    active_jobs[worker_rank].job_id = job->job_id;
+    memcpy(active_jobs[worker_rank].client_id, job->client_id, sizeof(job->client_id));
+    active_jobs[worker_rank].active = 1;
     MPI_Send(header, 4, MPI_UINT64_T, worker_rank, TAG_JOB_ASSIGNMENT,
              MPI_COMM_WORLD);
     if (header[3] > 0) {
@@ -63,6 +76,7 @@ static int receive_result(Scheduler *scheduler)
     int worker_rank = status.MPI_SOURCE;
     uint64_t expected_job_id;
     if (scheduler_get_active_job(scheduler, worker_rank, &expected_job_id) != 0 ||
+        !active_jobs[worker_rank].active || active_jobs[worker_rank].job_id != expected_job_id ||
         header[1] == 0 || header[1] > MAX_ANAGRAM_RESULT_SIZE) {
         abort_protocol("result came from an invalid worker or had an invalid size");
     }
@@ -87,6 +101,8 @@ static int receive_result(Scheduler *scheduler)
         free(result_data);
         abort_protocol("worker state could not be completed");
     }
+    printf("Client %s result received.\n", active_jobs[worker_rank].client_id);
+    memset(&active_jobs[worker_rank], 0, sizeof(active_jobs[worker_rank]));
 
     printf("Completed job %" PRIu64 " on worker %d:\n%s",
            header[0], worker_rank, result_data);
@@ -95,6 +111,33 @@ static int receive_result(Scheduler *scheduler)
     }
     free(result_data);
     return 0;
+}
+
+static void receive_available_results(Scheduler *scheduler)
+{
+    int available = 0;
+    MPI_Status status;
+    do {
+        MPI_Iprobe(MPI_ANY_SOURCE, TAG_RESULT_HEADER, MPI_COMM_WORLD, &available, &status);
+        if (available) receive_result(scheduler);
+    } while (available);
+}
+
+static void wait_with_result_progress(Scheduler *scheduler, unsigned int seconds)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        receive_available_results(scheduler);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t seconds_elapsed = (int64_t)now.tv_sec - (int64_t)start.tv_sec;
+        int64_t nanos_elapsed = (int64_t)now.tv_nsec - (int64_t)start.tv_nsec;
+        uint64_t elapsed_ns = (uint64_t)(seconds_elapsed * 1000000000LL + nanos_elapsed);
+        uint64_t target_ns = (uint64_t)seconds * 1000000000ULL;
+        if (elapsed_ns >= target_ns) break;
+        struct timespec pause = {0, 10000000};
+        nanosleep(&pause, NULL);
+    }
 }
 
 int dispatcher_run(int process_count, int argc, char **argv)
@@ -113,6 +156,12 @@ int dispatcher_run(int process_count, int argc, char **argv)
         stop_workers(process_count);
         return EXIT_FAILURE;
     }
+    active_jobs = calloc((size_t)process_count, sizeof(*active_jobs));
+    if (active_jobs == NULL) {
+        scheduler_destroy(&scheduler);
+        stop_workers(process_count);
+        return EXIT_FAILURE;
+    }
     if (job_input_open(&input, argv[1]) != 0) {
         fprintf(stderr, "Could not open input file: %s\n", argv[1]);
         stop_workers(process_count);
@@ -122,7 +171,13 @@ int dispatcher_run(int process_count, int argc, char **argv)
 
     Job job;
     int input_status;
-    while ((input_status = job_input_next(&input, &job)) == 1) {
+    InputEvent event = {0};
+    while ((input_status = job_input_next(&input, &job, &event)) > 0) {
+        if (input_status == INPUT_WAIT) {
+            printf("Waiting for %u seconds.\n", event.seconds);
+            wait_with_result_progress(&scheduler, event.seconds);
+            continue;
+        }
         int worker_rank = scheduler_find_free_worker(&scheduler);
         while (worker_rank == -1) {
             receive_result(&scheduler);
@@ -134,7 +189,7 @@ int dispatcher_run(int process_count, int argc, char **argv)
         }
     }
     if (input_status < 0) {
-        fprintf(stderr, "Invalid job input in file: %s\n", argv[1]);
+        fprintf(stderr, "Invalid input at line %zu in %s: %s\n", input.line_number, argv[1], event.error);
         failed = 1;
     }
 
@@ -144,5 +199,7 @@ int dispatcher_run(int process_count, int argc, char **argv)
     stop_workers(process_count);
     job_input_close(&input);
     scheduler_destroy(&scheduler);
+    free(active_jobs);
+    active_jobs = NULL;
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

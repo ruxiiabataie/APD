@@ -14,6 +14,7 @@ typedef struct {
     JobType type;
     uint64_t number;
     char text[9];
+    char client_id[32];
 } Job;
 
 #endif

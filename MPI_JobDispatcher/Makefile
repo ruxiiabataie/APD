@@ -6,6 +6,7 @@ SOURCES := src/main.c src/dispatcher.c src/worker.c src/job_executor.c \
 	src/algorithms.c src/job_input.c src/scheduler.c
 ALGORITHM_TEST := tests/test_algorithms
 SCHEDULER_TEST := tests/test_scheduler
+JOB_INPUT_TEST := tests/test_job_input
 
 .PHONY: all test clean
 
@@ -22,9 +23,13 @@ $(ALGORITHM_TEST): tests/test_algorithms.c src/algorithms.c include/algorithms.h
 $(SCHEDULER_TEST): tests/test_scheduler.c src/scheduler.c include/scheduler.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_scheduler.c src/scheduler.c
 
-test: $(ALGORITHM_TEST) $(SCHEDULER_TEST)
+$(JOB_INPUT_TEST): tests/test_job_input.c src/job_input.c include/job_input.h include/job.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tests/test_job_input.c src/job_input.c
+
+test: $(ALGORITHM_TEST) $(SCHEDULER_TEST) $(JOB_INPUT_TEST)
 	./$(ALGORITHM_TEST)
 	./$(SCHEDULER_TEST)
+	./$(JOB_INPUT_TEST)
 
 clean:
-	rm -f $(TARGET) $(ALGORITHM_TEST) $(SCHEDULER_TEST) src/*.o
+	rm -f $(TARGET) $(ALGORITHM_TEST) $(SCHEDULER_TEST) $(JOB_INPUT_TEST) src/*.o

@@ -1,86 +1,93 @@
 #include "job_input.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 int job_input_open(JobInput *input, const char *path)
 {
-    if (input == NULL || path == NULL) {
-        return -1;
-    }
+    if (input == NULL || path == NULL) return -1;
     input->file = fopen(path, "r");
     input->next_job_id = 1;
+    input->line_number = 0;
     return input->file == NULL ? -1 : 0;
 }
 
-static int parse_number(const char *text, uint64_t *number)
+static int parse_uint(const char *text, uint64_t *value, int allow_zero)
 {
-    if (text[0] == '-') {
-        return -1;
-    }
+    if (*text == '-' || *text == '\0') return -1;
     errno = 0;
     char *end = NULL;
-    unsigned long long value = strtoull(text, &end, 10);
-    if (errno == ERANGE || end == text || *end != '\0' || value == 0) {
-        return -1;
-    }
-    *number = (uint64_t)value;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || (!allow_zero && parsed == 0)) return -1;
+    *value = (uint64_t)parsed;
     return 0;
 }
 
-int job_input_next(JobInput *input, Job *job)
+int job_input_next(JobInput *input, Job *job, InputEvent *event)
 {
-    if (input == NULL || input->file == NULL || job == NULL) {
-        return -1;
-    }
-
+    if (input == NULL || input->file == NULL || job == NULL || event == NULL) return INPUT_ERROR;
     char line[256];
     while (fgets(line, sizeof(line), input->file) != NULL) {
-        size_t line_length = strlen(line);
-        if (line_length > 0 && line[line_length - 1] != '\n' &&
-            !feof(input->file)) {
-            return -1;
+        input->line_number++;
+        size_t length = strlen(line);
+        if (length && line[length - 1] != '\n' && !feof(input->file)) {
+            snprintf(event->error, sizeof(event->error), "line too long");
+            return INPUT_ERROR;
         }
-
-        char command[32];
-        char argument[128];
-        char extra;
-        int fields = sscanf(line, " %31s %127s %c", command, argument, &extra);
-        if (fields == EOF || fields == 0) {
-            continue;
+        char first[32], second[32], third[128], extra;
+        int fields = sscanf(line, " %31s %31s %127s %c", first, second, third, &extra);
+        if (fields == EOF || fields == 0) continue;
+        if (strcmp(first, "WAIT") == 0) {
+            uint64_t seconds;
+            if (fields != 2 || parse_uint(second, &seconds, 1) != 0 || seconds > UINT_MAX) {
+                snprintf(event->error, sizeof(event->error), "invalid WAIT value or format");
+                return INPUT_ERROR;
+            }
+            event->seconds = (unsigned int)seconds;
+            return INPUT_WAIT;
         }
-        if (fields != 2 || input->next_job_id == 0) {
-            return -1;
+        if (fields != 3 || strncmp(first, "CLI", 3) != 0 || first[3] == '\0') {
+            snprintf(event->error, sizeof(event->error), "invalid client request format");
+            return INPUT_ERROR;
         }
-
+        for (const char *p = first + 3; *p; ++p) {
+            if (!isdigit((unsigned char)*p)) {
+                snprintf(event->error, sizeof(event->error), "invalid client ID");
+                return INPUT_ERROR;
+            }
+        }
+        if (input->next_job_id == 0) {
+            snprintf(event->error, sizeof(event->error), "job ID overflow");
+            return INPUT_ERROR;
+        }
+        memset(job, 0, sizeof(*job));
         job->job_id = input->next_job_id++;
-        job->number = 0;
-        job->text[0] = '\0';
-        if (strcmp(command, "PRIMES") == 0) {
-            job->type = JOB_PRIMES;
-            if (parse_number(argument, &job->number) != 0) {
-                return -1;
+        memcpy(job->client_id, first, strlen(first) + 1);
+        if (strcmp(second, "PRIMES") == 0 || strcmp(second, "PRIMEDIVISORS") == 0) {
+            job->type = strcmp(second, "PRIMES") == 0 ? JOB_PRIMES : JOB_PRIMEDIVISORS;
+            if (parse_uint(third, &job->number, 0) != 0) {
+                snprintf(event->error, sizeof(event->error), "invalid numeric argument");
+                return INPUT_ERROR;
             }
-        } else if (strcmp(command, "PRIMEDIVISORS") == 0) {
-            job->type = JOB_PRIMEDIVISORS;
-            if (parse_number(argument, &job->number) != 0) {
-                return -1;
-            }
-        } else if (strcmp(command, "ANAGRAMS") == 0) {
-            size_t argument_length = strlen(argument);
-            if (argument_length == 0 || argument_length > 8) {
-                return -1;
+        } else if (strcmp(second, "ANAGRAMS") == 0) {
+            size_t n = strlen(third);
+            if (n == 0 || n > 8) {
+                snprintf(event->error, sizeof(event->error), "invalid anagram argument length");
+                return INPUT_ERROR;
             }
             job->type = JOB_ANAGRAMS;
-            memcpy(job->text, argument, argument_length + 1);
+            memcpy(job->text, third, n + 1);
         } else {
-            return -1;
+            snprintf(event->error, sizeof(event->error), "unknown command");
+            return INPUT_ERROR;
         }
-        return 1;
+        return INPUT_JOB;
     }
-
-    return ferror(input->file) ? -1 : 0;
+    return ferror(input->file) ? INPUT_ERROR : INPUT_END;
 }
 
 void job_input_close(JobInput *input)
