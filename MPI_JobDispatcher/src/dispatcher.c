@@ -13,6 +13,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 typedef struct {
     uint64_t job_id;
@@ -21,6 +23,70 @@ typedef struct {
 } ActiveJob;
 
 static ActiveJob *active_jobs;
+
+typedef struct ClientFile {
+    char client_id[32];
+    struct ClientFile *next;
+} ClientFile;
+
+static ClientFile *initialized_clients;
+
+static int write_client_result(const char *client_id, const char *result_data,
+                               size_t result_size)
+{
+    ClientFile *entry = initialized_clients;
+    while (entry != NULL && strcmp(entry->client_id, client_id) != 0) {
+        entry = entry->next;
+    }
+
+    char path[64];
+    int path_length = snprintf(path, sizeof(path), "output/%s.out", client_id);
+    if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
+        fprintf(stderr, "Could not create result path for client %s.\n", client_id);
+        return -1;
+    }
+
+    ClientFile *new_entry = NULL;
+    if (entry == NULL) {
+        new_entry = malloc(sizeof(*new_entry));
+        if (new_entry == NULL) {
+            fprintf(stderr, "Could not track result file for client %s.\n", client_id);
+            return -1;
+        }
+        memcpy(new_entry->client_id, client_id, strlen(client_id) + 1);
+    }
+
+    FILE *file = fopen(path, entry == NULL ? "w" : "a");
+    if (file == NULL) {
+        fprintf(stderr, "Could not open result file %s: %s\n", path, strerror(errno));
+        free(new_entry);
+        return -1;
+    }
+    if (new_entry != NULL) {
+        new_entry->next = initialized_clients;
+        initialized_clients = new_entry;
+    }
+
+    int failed = fwrite(result_data, 1, result_size, file) != result_size;
+    if (result_size > 0 && result_data[result_size - 1] != '\n') {
+        if (fputc('\n', file) == EOF) failed = 1;
+    }
+    if (fclose(file) != 0) failed = 1;
+    if (failed) {
+        fprintf(stderr, "Could not write result file %s.\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+static void clear_client_files(void)
+{
+    while (initialized_clients != NULL) {
+        ClientFile *entry = initialized_clients;
+        initialized_clients = entry->next;
+        free(entry);
+    }
+}
 
 static void stop_workers(int process_count)
 {
@@ -66,7 +132,7 @@ static void abort_protocol(const char *message)
     exit(EXIT_FAILURE);
 }
 
-static int receive_result(Scheduler *scheduler)
+static int receive_result(Scheduler *scheduler, int *failed)
 {
     uint64_t header[2];
     MPI_Status status;
@@ -97,6 +163,10 @@ static int receive_result(Scheduler *scheduler)
         free(result_data);
         abort_protocol("result job ID or null terminator did not match");
     }
+    if (write_client_result(active_jobs[worker_rank].client_id, result_data,
+                            (size_t)header[1] - 1) != 0) {
+        *failed = 1;
+    }
     if (scheduler_complete_job(scheduler, worker_rank, header[0]) != 0) {
         free(result_data);
         abort_protocol("worker state could not be completed");
@@ -113,22 +183,23 @@ static int receive_result(Scheduler *scheduler)
     return 0;
 }
 
-static void receive_available_results(Scheduler *scheduler)
+static void receive_available_results(Scheduler *scheduler, int *failed)
 {
     int available = 0;
     MPI_Status status;
     do {
         MPI_Iprobe(MPI_ANY_SOURCE, TAG_RESULT_HEADER, MPI_COMM_WORLD, &available, &status);
-        if (available) receive_result(scheduler);
+        if (available) receive_result(scheduler, failed);
     } while (available);
 }
 
-static void wait_with_result_progress(Scheduler *scheduler, unsigned int seconds)
+static void wait_with_result_progress(Scheduler *scheduler, unsigned int seconds,
+                                      int *failed)
 {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        receive_available_results(scheduler);
+        receive_available_results(scheduler, failed);
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t seconds_elapsed = (int64_t)now.tv_sec - (int64_t)start.tv_sec;
         int64_t nanos_elapsed = (int64_t)now.tv_nsec - (int64_t)start.tv_nsec;
@@ -168,6 +239,10 @@ int dispatcher_run(int process_count, int argc, char **argv)
         scheduler_destroy(&scheduler);
         return EXIT_FAILURE;
     }
+    if (mkdir("output", 0777) != 0 && errno != EEXIST) {
+        fprintf(stderr, "Could not create output directory: %s\n", strerror(errno));
+        failed = 1;
+    }
 
     Job job;
     int input_status;
@@ -175,12 +250,12 @@ int dispatcher_run(int process_count, int argc, char **argv)
     while ((input_status = job_input_next(&input, &job, &event)) > 0) {
         if (input_status == INPUT_WAIT) {
             printf("Waiting for %u seconds.\n", event.seconds);
-            wait_with_result_progress(&scheduler, event.seconds);
+            wait_with_result_progress(&scheduler, event.seconds, &failed);
             continue;
         }
         int worker_rank = scheduler_find_free_worker(&scheduler);
         while (worker_rank == -1) {
-            receive_result(&scheduler);
+            receive_result(&scheduler, &failed);
             worker_rank = scheduler_find_free_worker(&scheduler);
         }
         if (dispatch_job(&scheduler, worker_rank, &job) != 0) {
@@ -194,12 +269,13 @@ int dispatcher_run(int process_count, int argc, char **argv)
     }
 
     while (scheduler_busy_worker_count(&scheduler) > 0) {
-        receive_result(&scheduler);
+        receive_result(&scheduler, &failed);
     }
     stop_workers(process_count);
     job_input_close(&input);
     scheduler_destroy(&scheduler);
     free(active_jobs);
     active_jobs = NULL;
+    clear_client_files();
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
