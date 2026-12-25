@@ -31,6 +31,41 @@ typedef struct ClientFile {
 
 static ClientFile *initialized_clients;
 
+static int log_event(FILE **log_file, int *failed, const char *event,
+                     uint64_t job_id, const char *client_id, int worker_rank)
+{
+    if (*log_file == NULL) return -1;
+
+    struct timespec timestamp;
+    struct tm local_time;
+    char time_text[32];
+    if (clock_gettime(CLOCK_REALTIME, &timestamp) != 0 ||
+        localtime_r(&timestamp.tv_sec, &local_time) == NULL ||
+        strftime(time_text, sizeof(time_text), "%Y-%m-%d %H:%M:%S", &local_time) == 0) {
+        fprintf(stderr, "Could not create timestamp for dispatcher log.\n");
+        *failed = 1;
+        fclose(*log_file);
+        *log_file = NULL;
+        return -1;
+    }
+
+    int result = fprintf(*log_file, "%s.%03ld | %s | %" PRIu64 " | %s | ",
+                         time_text, timestamp.tv_nsec / 1000000L, event,
+                         job_id, client_id);
+    if (result >= 0) {
+        result = worker_rank < 0 ? fprintf(*log_file, "-\n") :
+            fprintf(*log_file, "%d\n", worker_rank);
+    }
+    if (result < 0 || fflush(*log_file) != 0) {
+        fprintf(stderr, "Could not write dispatcher log.\n");
+        *failed = 1;
+        fclose(*log_file);
+        *log_file = NULL;
+        return -1;
+    }
+    return 0;
+}
+
 static int write_client_result(const char *client_id, const char *result_data,
                                size_t result_size)
 {
@@ -97,7 +132,7 @@ static void stop_workers(int process_count)
 }
 
 static int dispatch_job(Scheduler *scheduler, int worker_rank,
-                        const Job *job)
+                        const Job *job, FILE **log_file, int *failed)
 {
     uint64_t header[4] = {
         job->job_id,
@@ -118,6 +153,8 @@ static int dispatch_job(Scheduler *scheduler, int worker_rank,
         MPI_Send(job->text, (int)header[3], MPI_CHAR, worker_rank,
                  TAG_JOB_ASSIGNMENT, MPI_COMM_WORLD);
     }
+    log_event(log_file, failed, "DISPATCHED", job->job_id, job->client_id,
+              worker_rank);
     printf("Assigned job %" PRIu64 " to worker %d.\n",
            job->job_id, worker_rank);
     return 0;
@@ -132,7 +169,7 @@ static void abort_protocol(const char *message)
     exit(EXIT_FAILURE);
 }
 
-static int receive_result(Scheduler *scheduler, int *failed)
+static int receive_result(Scheduler *scheduler, FILE **log_file, int *failed)
 {
     uint64_t header[2];
     MPI_Status status;
@@ -163,6 +200,8 @@ static int receive_result(Scheduler *scheduler, int *failed)
         free(result_data);
         abort_protocol("result job ID or null terminator did not match");
     }
+    log_event(log_file, failed, "COMPLETED", header[0],
+              active_jobs[worker_rank].client_id, worker_rank);
     if (write_client_result(active_jobs[worker_rank].client_id, result_data,
                             (size_t)header[1] - 1) != 0) {
         *failed = 1;
@@ -183,23 +222,24 @@ static int receive_result(Scheduler *scheduler, int *failed)
     return 0;
 }
 
-static void receive_available_results(Scheduler *scheduler, int *failed)
+static void receive_available_results(Scheduler *scheduler, FILE **log_file,
+                                      int *failed)
 {
     int available = 0;
     MPI_Status status;
     do {
         MPI_Iprobe(MPI_ANY_SOURCE, TAG_RESULT_HEADER, MPI_COMM_WORLD, &available, &status);
-        if (available) receive_result(scheduler, failed);
+        if (available) receive_result(scheduler, log_file, failed);
     } while (available);
 }
 
 static void wait_with_result_progress(Scheduler *scheduler, unsigned int seconds,
-                                      int *failed)
+                                      FILE **log_file, int *failed)
 {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        receive_available_results(scheduler, failed);
+        receive_available_results(scheduler, log_file, failed);
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t seconds_elapsed = (int64_t)now.tv_sec - (int64_t)start.tv_sec;
         int64_t nanos_elapsed = (int64_t)now.tv_nsec - (int64_t)start.tv_nsec;
@@ -243,6 +283,17 @@ int dispatcher_run(int process_count, int argc, char **argv)
         fprintf(stderr, "Could not create output directory: %s\n", strerror(errno));
         failed = 1;
     }
+    FILE *log_file = NULL;
+    if (mkdir("logs", 0777) != 0 && errno != EEXIST) {
+        fprintf(stderr, "Could not create log directory: %s\n", strerror(errno));
+        failed = 1;
+    } else {
+        log_file = fopen("logs/dispatcher.log", "w");
+        if (log_file == NULL) {
+            fprintf(stderr, "Could not open dispatcher log: %s\n", strerror(errno));
+            failed = 1;
+        }
+    }
 
     Job job;
     int input_status;
@@ -250,15 +301,17 @@ int dispatcher_run(int process_count, int argc, char **argv)
     while ((input_status = job_input_next(&input, &job, &event)) > 0) {
         if (input_status == INPUT_WAIT) {
             printf("Waiting for %u seconds.\n", event.seconds);
-            wait_with_result_progress(&scheduler, event.seconds, &failed);
+            wait_with_result_progress(&scheduler, event.seconds, &log_file,
+                                      &failed);
             continue;
         }
+        log_event(&log_file, &failed, "RECEIVED", job.job_id, job.client_id, -1);
         int worker_rank = scheduler_find_free_worker(&scheduler);
         while (worker_rank == -1) {
-            receive_result(&scheduler, &failed);
+            receive_result(&scheduler, &log_file, &failed);
             worker_rank = scheduler_find_free_worker(&scheduler);
         }
-        if (dispatch_job(&scheduler, worker_rank, &job) != 0) {
+        if (dispatch_job(&scheduler, worker_rank, &job, &log_file, &failed) != 0) {
             failed = 1;
             break;
         }
@@ -269,7 +322,7 @@ int dispatcher_run(int process_count, int argc, char **argv)
     }
 
     while (scheduler_busy_worker_count(&scheduler) > 0) {
-        receive_result(&scheduler, &failed);
+        receive_result(&scheduler, &log_file, &failed);
     }
     stop_workers(process_count);
     job_input_close(&input);
@@ -277,5 +330,9 @@ int dispatcher_run(int process_count, int argc, char **argv)
     free(active_jobs);
     active_jobs = NULL;
     clear_client_files();
+    if (log_file != NULL && fclose(log_file) != 0) {
+        fprintf(stderr, "Could not close dispatcher log.\n");
+        failed = 1;
+    }
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
