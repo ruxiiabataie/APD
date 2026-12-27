@@ -1,0 +1,2 @@
+dispatcher-host slots=2
+worker-host slots=2

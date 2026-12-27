@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
 
@@ -31,10 +30,10 @@ typedef struct ClientFile {
 
 static ClientFile *initialized_clients;
 
-static int log_event(FILE **log_file, int *failed, const char *event,
-                     uint64_t job_id, const char *client_id, int worker_rank)
+static void log_event(FILE **log_file, int *failed, const char *event,
+                      uint64_t job_id, const char *client_id, int worker_rank)
 {
-    if (*log_file == NULL) return -1;
+    if (*log_file == NULL) return;
 
     struct timespec timestamp;
     struct tm local_time;
@@ -46,7 +45,7 @@ static int log_event(FILE **log_file, int *failed, const char *event,
         *failed = 1;
         fclose(*log_file);
         *log_file = NULL;
-        return -1;
+        return;
     }
 
     int result = fprintf(*log_file, "%s.%03ld | %s | %" PRIu64 " | %s | ",
@@ -61,9 +60,8 @@ static int log_event(FILE **log_file, int *failed, const char *event,
         *failed = 1;
         fclose(*log_file);
         *log_file = NULL;
-        return -1;
+        return;
     }
-    return 0;
 }
 
 static int write_client_result(const char *client_id, const char *result_data,
@@ -169,7 +167,7 @@ static void abort_protocol(const char *message)
     exit(EXIT_FAILURE);
 }
 
-static int receive_result(Scheduler *scheduler, FILE **log_file, int *failed)
+static void receive_result(Scheduler *scheduler, FILE **log_file, int *failed)
 {
     uint64_t header[2];
     MPI_Status status;
@@ -219,16 +217,15 @@ static int receive_result(Scheduler *scheduler, FILE **log_file, int *failed)
         putchar('\n');
     }
     free(result_data);
-    return 0;
 }
 
 static void receive_available_results(Scheduler *scheduler, FILE **log_file,
                                       int *failed)
 {
     int available = 0;
-    MPI_Status status;
     do {
-        MPI_Iprobe(MPI_ANY_SOURCE, TAG_RESULT_HEADER, MPI_COMM_WORLD, &available, &status);
+        MPI_Iprobe(MPI_ANY_SOURCE, TAG_RESULT_HEADER, MPI_COMM_WORLD, &available,
+                   MPI_STATUS_IGNORE);
         if (available) receive_result(scheduler, log_file, failed);
     } while (available);
 }

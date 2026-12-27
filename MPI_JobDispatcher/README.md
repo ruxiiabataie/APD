@@ -1,59 +1,70 @@
 # MPI Job Dispatcher
 
-An academic project for the Advanced Parallel Programming course. It simulates a small server cluster: one MPI process dispatches client jobs to worker processes, collects their results, writes per-client result files, and records timing information.
+## Project description
 
-## Objectives
+A C and MPI job dispatcher that reads client requests from a command file and assigns them to worker processes.
 
-- Practice MPI point-to-point communication and a master-slave design in C.
-- Schedule independent jobs dynamically as workers become available.
-- Compare serial and MPI execution on a workload of commands.
-- Keep the required implementation understandable and extensible. Matrix operations are a later optional extension.
+## Architecture
 
-## Technologies
+All MPI processes run the same program. Rank 0 is the Dispatcher; ranks 1 through P−1 are Workers. The Dispatcher assigns each job to the lowest-ranked free Worker, receives completed results, writes per-client result files, and records job lifecycle events. During a WAIT interval, it continues processing Worker results but does not read the next request until the interval expires.
 
-- C
-- MPI, built with `mpicc` and run with `mpiexec`
-- Make
+## Implemented functionality
 
-## Functionality
+The supported commands are `PRIMES`, `PRIMEDIVISORS`, and `ANAGRAMS`. Input files may also contain `WAIT seconds` lines. The Dispatcher validates requests, schedules jobs dynamically, writes results per client, and logs receipt, dispatch, and completion events. A separate `serial_executor` runs the supported jobs serially for comparison; it does not support WAIT.
 
-The mandatory commands are `PRIMES N`, `PRIMEDIVISORS N`, and `ANAGRAMS name`. A command file can also contain `WAIT seconds` lines, which delay reading the next request. The dispatcher writes one result file per client and a log containing the reception, dispatch, and completion times. The application must run with processes on one machine or distributed across multiple machines. 
-
-Optional functionality is `MATRIXADD` and `MATRIXMULT`. Large operations would use groups of workers. This is out of scope until all mandatory functionality is complete.
-
-## High-level operation
-
-All MPI processes run the same program (SPMD). Rank 0 reads the command file and acts as dispatcher. Ranks 1 through P−1 wait for jobs and execute them. The dispatcher sends each new job to the first free worker. If all workers are busy, it receives a result from whichever worker finishes first, then reuses that worker. It writes results and logs centrally. The dispatcher also processes worker results during `WAIT` intervals without reading the next request early.
-
-## Planned repository structure
+## Project structure
 
 ```text
-MPI_JobDispatcher/
-├── src/
-│   ├── main.c
-│   ├── dispatcher.c
-│   ├── worker.c
-│   ├── scheduler.c
-│   ├── commands.c
-│   ├── algorithms.c
-│   ├── results.c
-│   └── logger.c
-├── include/
-│   ├── common.h
-│   └── dispatcher.h, worker.h, scheduler.h, commands.h,
-│       algorithms.h, results.h, logger.h
-├── docs/
-│   ├── REQUIREMENTS.md
-│   ├── ARCHITECTURE.md
-│   ├── COMMUNICATION_PROTOCOL.md
-│   └── IMPLEMENTATION_PLAN.md
-├── tests/
-├── input/
-├── output/       # generated client results
-├── logs/         # generated run logs
-├── benchmarks/   # benchmark inputs/scripts; generated results ignored
-├── Makefile
-└── README.md
+include/       Public module headers
+src/           Dispatcher, Worker, scheduler, input, executor, and algorithms
+tests/         Unit tests, MPI integration inputs, and test runner
+output/        Per-client result files created at runtime
+logs/          Dispatcher log created at runtime
+Makefile       Build and test targets
 ```
 
+## Build and run
 
+```sh
+make
+make serial_executor
+make test
+mpirun --allow-run-as-root -np 4 ./dispatcher tests/input/jobs_mixed.txt
+./serial_executor tests/input/jobs_small.txt
+```
+
+The MPI application requires at least two processes and one input-file argument. `serial_executor` takes one input-file argument and rejects WAIT events.
+
+## Multi-machine run with Open MPI
+
+Install the same Open MPI release on both computers. The source tree must be available at the same absolute path on both machines, and each machine must build its own `dispatcher` executable with `mpicc`. SSH must work without an interactive password or passphrase between the participating computers, as Open MPI may use a tree-based launch. Open MPI commands and libraries must be available in the remote environment, and both hostnames must resolve and be reachable over the network.
+
+On each computer, from the project directory:
+
+```sh
+make clean
+make
+```
+
+On the computer that will run rank 0, create `hosts.txt` from this example and replace the names with reachable hostnames:
+
+```text
+dispatcher-host slots=2
+worker-host slots=2
+```
+
+From that computer’s project directory, launch four processes with two processes mapped to each host:
+
+```sh
+mpirun --hostfile hosts.txt --map-by ppr:2:node --rank-by node -np 4 ./dispatcher tests/input/jobs_mixed.txt
+```
+
+This mapping places rank 0 and a Worker on the first host, with Workers on the second host as well. Only rank 0 opens the input file and writes `output/CLI<n>.out` and `logs/dispatcher.log`; the Workers receive job data and return result messages through `MPI_COMM_WORLD`.
+
+## Input and output
+
+Each request has the form `CLI<n> COMMAND ARGUMENT`, for example `CLI0 PRIMES 100`. A delay has the form `WAIT seconds`.
+
+Results are written to `output/CLI<n>.out`, with one file per client. The Dispatcher log is written to `logs/dispatcher.log`. Both paths are relative to the program's current working directory.
+
+The serial-versus-MPI performance experiment used a generated 1,000-command workload. The workload and measurements are in `benchmarks/generated/jobs_4319_1000.txt` and `benchmarks/results/day9_1000_seed4319.csv`.
