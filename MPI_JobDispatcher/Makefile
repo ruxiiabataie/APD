@@ -4,9 +4,9 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
 TARGET := dispatcher
 SERIAL_TARGET := serial_executor
 SOURCES := src/main.c src/dispatcher.c src/worker.c src/job_executor.c \
-	src/algorithms.c src/job_input.c src/scheduler.c
-SERIAL_SOURCES := src/serial_executor.c src/job_executor.c src/algorithms.c \
-	src/job_input.c
+	src/algorithms.c src/job_input.c src/scheduler.c src/serial_executor.c
+SERIAL_SOURCES := src/serial_main.c src/serial_executor.c src/job_executor.c \
+	src/algorithms.c src/job_input.c
 ALGORITHM_TEST := tests/test_algorithms
 SCHEDULER_TEST := tests/test_scheduler
 JOB_INPUT_TEST := tests/test_job_input
@@ -17,11 +17,12 @@ all: $(TARGET)
 
 $(TARGET): $(SOURCES) include/algorithms.h include/dispatcher.h include/job.h \
 	include/job_executor.h include/job_input.h include/mpi_protocol.h \
-	include/scheduler.h include/worker.h
+	include/scheduler.h include/worker.h include/serial_executor.h
 	$(MPICC) $(CFLAGS) -Iinclude -o $@ $(SOURCES)
 
 $(SERIAL_TARGET): $(SERIAL_SOURCES) include/algorithms.h include/job.h \
-	include/job_executor.h include/job_input.h include/mpi_protocol.h
+	include/job_executor.h include/job_input.h include/mpi_protocol.h \
+	include/serial_executor.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ $(SERIAL_SOURCES)
 
 $(ALGORITHM_TEST): tests/test_algorithms.c src/algorithms.c include/algorithms.h

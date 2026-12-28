@@ -1,11 +1,13 @@
 #include "job_executor.h"
 #include "job_input.h"
+#include "serial_executor.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 typedef struct ClientFile {
     char client_id[32];
@@ -57,16 +59,11 @@ static void free_clients(ClientFile *clients)
     }
 }
 
-int main(int argc, char **argv)
+int serial_executor_run(const char *input_path)
 {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <input-file>\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
     JobInput input = {0};
-    if (job_input_open(&input, argv[1]) != 0) {
-        fprintf(stderr, "Could not open input file: %s\n", argv[1]);
+    if (job_input_open(&input, input_path) != 0) {
+        fprintf(stderr, "Could not open input file: %s\n", input_path);
         return EXIT_FAILURE;
     }
     if (mkdir("output", 0777) != 0 && errno != EEXIST) {
@@ -82,9 +79,10 @@ int main(int argc, char **argv)
     int failed = 0;
     while ((status = job_input_next(&input, &job, &event)) > 0) {
         if (status == INPUT_WAIT) {
-            fprintf(stderr, "WAIT is not supported by the serial benchmark executor.\n");
-            failed = 1;
-            break;
+            struct timespec delay = {(time_t)event.seconds, 0};
+            while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
+            }
+            continue;
         }
         char *result_data = NULL;
         uint64_t result_size = 0;
@@ -104,7 +102,7 @@ int main(int argc, char **argv)
     }
     if (status < 0) {
         fprintf(stderr, "Invalid input at line %zu in %s: %s\n",
-                input.line_number, argv[1], event.error);
+                input.line_number, input_path, event.error);
         failed = 1;
     }
 
